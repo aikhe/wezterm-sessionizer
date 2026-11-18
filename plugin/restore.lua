@@ -1,7 +1,7 @@
 -- Restore phase. Recreates layout from snapshot data with spawn_tab
--- plus directional splits. Extra windows spawn as new OS windows in the
--- same workspace. Shell panes land in their cwd, anything else gets its
--- saved process re-run with Enter.
+-- plus directional splits. Tabs of every saved window land in one window,
+-- so restoring never opens an OS window. Shell panes land in their cwd,
+-- anything else gets its saved process re-run with Enter.
 local wezterm = require("wezterm")
 local act = wezterm.action
 local platform = require("platform")
@@ -166,22 +166,25 @@ local function restore_panes(tab, tab_data)
 	end
 end
 
----Spawn one tab per saved tab. Pristine leftovers are closed by the
----caller after spawning, so failures never destroy the starting tab.
----@param window Window
+---Recreate one saved tab, in `tab` when given or else a new tab of mux_win.
+---Pristine leftovers are closed by the caller after spawning, so failures
+---never destroy the starting tab.
+---@param mux_win MuxWindow
 ---@param tab_data SnapshotTabData
+---@param tab MuxTab|nil
 ---@return MuxTab|nil
-local function restore_tab(window, tab_data)
+local function restore_tab(mux_win, tab_data, tab)
 	if not tab_data.panes or #tab_data.panes == 0 then
 		return nil
 	end
 	local ok, new_tab = pcall(function()
-		local cwd = platform.normalize_cwd(tab_data.panes[1].cwd)
-		local tab
-		if cwd then
-			tab = window:mux_window():spawn_tab({ cwd = cwd })
-		else
-			tab = window:mux_window():spawn_tab()
+		if not tab then
+			local cwd = platform.normalize_cwd(tab_data.panes[1].cwd)
+			if cwd then
+				tab = mux_win:spawn_tab({ cwd = cwd })
+			else
+				tab = mux_win:spawn_tab()
+			end
 		end
 		if tab_data.title ~= "" then
 			tab:set_title(tab_data.title)
@@ -235,73 +238,78 @@ local function close_tab(window, old_tab)
 	end
 end
 
----The single tab when the window holds exactly one, no questions asked.
----Used for just-created workspaces whose panes may not report yet.
----@param window Window
----@return MuxTab|nil
-local function first_tab(window)
-	local ok, tab = pcall(function()
-		local tabs = window:mux_window():tabs()
-		if #tabs ~= 1 then
-			return nil
-		end
-		return tabs[1]
-	end)
-	if ok then
-		return tab
-	end
-	return nil
-end
-
----Recreate all saved windows. Pristine starting tabs are replaced, live
----content is kept and the session lands alongside it.
----@param window Window
----@param workspace_name string
+---Recreate every saved tab in one mux window. Tabs of extra saved windows
+---join it too, so a restore never opens an OS window. The first saved tab
+---goes into `first` when given.
+---@param mux_win MuxWindow
 ---@param data SnapshotData
----@param fresh boolean just-switched workspace, replace its single tab blindly
----@return boolean
-function restore.run(window, workspace_name, data, fresh)
-	if not data or not data.windows or #data.windows == 0 then
-		return false
-	end
+---@param first MuxTab|nil
+---@return number created tabs
+local function restore_tabs(mux_win, data, first)
 	local created = 0
-	local ok, err = pcall(function()
-		for idx, win_data in ipairs(data.windows) do
-			local target = window
-			if idx > 1 then
-				local _, _, w = wezterm.mux.spawn_window({ workspace = workspace_name })
-				target = w:gui_window()
-			end
-			local active_tab = nil
-			local old_tab = nil
-			if fresh then
-				old_tab = first_tab(target)
-			else
-				old_tab = pristine_tab(target)
-			end
-			local created_before = created
-			for _, tab_data in ipairs(win_data.tabs) do
-				local tab = restore_tab(target, tab_data)
-				if tab then
-					created = created + 1
-					if tab_data.is_active then
-						active_tab = tab
-					end
+	local active_tab = nil
+	for _, win_data in ipairs(data.windows or {}) do
+		for _, tab_data in ipairs(win_data.tabs) do
+			local tab = restore_tab(mux_win, tab_data, first)
+			if tab then
+				first = nil
+				created = created + 1
+				if tab_data.is_active and not active_tab then
+					active_tab = tab
 				end
 			end
-			if active_tab then
-				active_tab:activate()
-			end
-			if old_tab and created > created_before then
-				close_tab(target, old_tab)
-			end
 		end
-	end)
-	if not ok then
-		wezterm.log_info("restore failed: " .. tostring(err))
-		return false
+	end
+	if active_tab then
+		active_tab:activate()
 	end
 	wezterm.log_info("restore: created " .. created .. " tabs")
+	return created
+end
+
+---Restore into the window's own mux window. A pristine starting tab is
+---replaced, live content is kept and the session lands alongside it.
+---@param window Window
+---@param data SnapshotData
+---@return boolean
+function restore.into_window(window, data)
+	local mux_win = window:mux_window()
+	local old_tab = pristine_tab(window)
+	local ok, created = pcall(restore_tabs, mux_win, data)
+	if not ok then
+		wezterm.log_info("restore failed: " .. tostring(created))
+		return false
+	end
+	if old_tab and created > 0 then
+		close_tab(window, old_tab)
+	end
+	return created > 0
+end
+
+---Build a saved session as a new workspace before switching to it. Its mux
+---window gets no OS window until the switch, which then shows it in the
+---current one, and the first tab is the window's own so nothing is left over.
+---@param name string
+---@param data SnapshotData
+---@return boolean
+function restore.new_workspace(name, data)
+	local first = data.windows and data.windows[1] and data.windows[1].tabs[1]
+	if not first or not first.panes or #first.panes == 0 then
+		return false
+	end
+	local ok, created = pcall(function()
+		local args = { workspace = name }
+		local cwd = platform.normalize_cwd(first.panes[1].cwd)
+		if cwd then
+			args.cwd = cwd
+		end
+		local tab, _, mux_win = wezterm.mux.spawn_window(args)
+		return restore_tabs(mux_win, data, tab)
+	end)
+	if not ok then
+		wezterm.log_info("restore failed: " .. tostring(created))
+		return false
+	end
 	return created > 0
 end
 
