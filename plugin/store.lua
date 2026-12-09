@@ -58,6 +58,18 @@ function store.load(file_path)
 	return data
 end
 
+---True when a state file exists.
+---@param file_path string
+---@return boolean
+function store.exists(file_path)
+	local file = io.open(file_path, "r")
+	if not file then
+		return false
+	end
+	file:close()
+	return true
+end
+
 ---Delete a state file.
 ---@param file_path string
 ---@return boolean

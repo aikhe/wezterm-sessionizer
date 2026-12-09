@@ -66,13 +66,16 @@ local function ensure_dir()
 	dir_ready = store.ensure_dir(state_dir)
 end
 
----Name the session by its dir and save it as JSON. Resaving the same
----dir updates the same file. The default workspace is never saved.
+---Save the workspace as JSON, replacing its whole saved file. An already
+---saved session keeps its name, so resaving overwrites it no matter which
+---dir the active pane is in. Unsaved workspaces are named by that dir.
+---The default workspace is never saved.
 ---@param window Window
 function pub.save_state(window)
 	ensure_dir()
 	local pane = window:active_pane()
-	if pane then
+	local is_saved = store.exists(store.state_file_for(state_dir, window:active_workspace()))
+	if pane and not is_saved then
 		local cwd = pane:get_current_working_dir()
 		local path = cwd and platform.normalize_cwd(tostring(cwd)) or nil
 		if path then
