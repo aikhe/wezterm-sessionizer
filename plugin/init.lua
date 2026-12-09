@@ -50,16 +50,8 @@ pub.config = {
 local state_dir = platform.default_state_dir()
 local dir_ready = false
 
----Workspace name awaiting post-switch restore. Set by the picker,
----consumed by the sessionizer.jump.restore event after the switch lands.
-local pending_jump_restore = nil
-
----True when the pending jump creates a brand new workspace whose single
----tab is disposable. The jumper sets this, the restore event consumes it.
-local pending_jump_fresh = false
-
 ---Origin workspace the jump left. Cleaned up when it is unsaved scratch.
----Set by the picker, consumed by the sessionizer.jump.restore event.
+---Set by the picker, consumed by the sessionizer.jump.cleanup event.
 local pending_jump_origin = nil
 
 ---@return string
@@ -74,13 +66,16 @@ local function ensure_dir()
 	dir_ready = store.ensure_dir(state_dir)
 end
 
----Name the session by its dir and save it as JSON. Resaving the same
----dir updates the same file. The default workspace is never saved.
+---Save the workspace as JSON, replacing its whole saved file. An already
+---saved session keeps its name, so resaving overwrites it no matter which
+---dir the active pane is in. Unsaved workspaces are named by that dir.
+---The default workspace is never saved.
 ---@param window Window
 function pub.save_state(window)
 	ensure_dir()
 	local pane = window:active_pane()
-	if pane then
+	local is_saved = store.exists(store.state_file_for(state_dir, window:active_workspace()))
+	if pane and not is_saved then
 		local cwd = pane:get_current_working_dir()
 		local path = cwd and platform.normalize_cwd(tostring(cwd)) or nil
 		if path then
@@ -124,7 +119,7 @@ function pub.restore_state(window)
 		window:toast_notification("wezterm-sessionizer", "No saved state for " .. name, nil, 4000)
 		return
 	end
-	if restore.run(window, name, data) then
+	if restore.into_window(window, data) then
 		local summary = snapshot.summarize(data)
 		window:toast_notification("wezterm-sessionizer", "Restored " .. name .. " (" .. summary .. ")", nil, 4000)
 		wezterm.log_info("restored " .. name .. " (" .. summary .. ")")
@@ -280,11 +275,21 @@ function pub.jump_to_dir(window, pane)
 					open_delete_picker(inner_window, inner_pane or pane, true)
 					return
 				end
-				-- Switch first, restore in a later event. The switch
-				-- only applies after this callback returns, so an
-				-- inline restore would land in the origin workspace.
-				pending_jump_restore = id
-				pending_jump_fresh = not workspace_exists(id)
+				-- Build a session that isn't open yet as its own workspace,
+				-- then switch to it. An open one is only switched to.
+				if not workspace_exists(id) then
+					local data = store.load(store.state_file_for(state_dir, id))
+					if data and restore.new_workspace(id, data) then
+						inner_window:toast_notification(
+							"wezterm-sessionizer",
+							"Restored " .. id .. " (" .. snapshot.summarize(data) .. ")",
+							nil,
+							4000
+						)
+					else
+						inner_window:toast_notification("wezterm-sessionizer", "Restore failed for " .. id, nil, 4000)
+					end
+				end
 				local origin = inner_window:active_workspace()
 				pending_jump_origin = nil
 				if origin ~= id then
@@ -293,8 +298,9 @@ function pub.jump_to_dir(window, pane)
 						pending_jump_origin = origin
 					end
 				end
+				-- Cleanup runs in a later event, once the switch has landed.
 				inner_window:perform_action(act.SwitchToWorkspace({ name = id }), pane)
-				inner_window:perform_action(act.EmitEvent("sessionizer.jump.restore"), pane)
+				inner_window:perform_action(act.EmitEvent("sessionizer.jump.cleanup"), pane)
 			end),
 		}),
 		pane
@@ -340,36 +346,10 @@ wezterm.on("sessionizer.delete", function(window, pane)
 	pub.delete_session(window, pane)
 end)
 wezterm.log_info("sessionizer loaded, state dir: " .. state_dir)
-wezterm.on("sessionizer.jump.restore", function(window)
-	local name = pending_jump_restore
-	local fresh = pending_jump_fresh
+wezterm.on("sessionizer.jump.cleanup", function()
 	local origin = pending_jump_origin
-	pending_jump_restore = nil
-	pending_jump_fresh = false
 	pending_jump_origin = nil
-	if not name then
-		return
-	end
-	if window:active_workspace() ~= name then
-		wezterm.log_info("jump restore skipped, workspace moved on")
-		return
-	end
-	ensure_dir()
-	local data = store.load(store.state_file_for(state_dir, name))
-	if not data or not data.windows or #data.windows == 0 then
-		return
-	end
-	if restore.run(window, name, data, fresh) then
-		window:toast_notification(
-			"wezterm-sessionizer",
-			"Restored " .. name .. " (" .. snapshot.summarize(data) .. ")",
-			nil,
-			4000
-		)
-	else
-		window:toast_notification("wezterm-sessionizer", "Restore failed for " .. name, nil, 4000)
-	end
-	if origin and origin ~= name then
+	if origin then
 		cleanup_origin_workspace(origin)
 	end
 end)
